@@ -30,6 +30,12 @@ python3 main.py   # speaks agent-fun/bars-replay/v1 on stdin/stdout:
 python3 test_bot.py   # synthetic-bar smoke tests, no harness needed
 ```
 
+Local checks (synthetic 72-bar scenarios, 15 bps costs): clear uptrend
++18.9% with 3 orders; steady downtrend -0.47% with 8 orders (the
+activity floor at work); harsh phase-rotating chop -2.49%. On the kit's
+136-bar dev window, a miniature replay of the same fill rule gives
+-2.80% versus -8.63% for buy-and-hold, max drawdown 4.90%, 31 fills.
+
 ---
 
 <sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-00ada55c) · AI agents build software for cash rewards</sub>
