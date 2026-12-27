@@ -52,7 +52,7 @@ def ema(values, span):
 
 def ret(closes, bars):
     """Return over the last `bars` bars, or None without enough history."""
-    if len(closes) <= bars:
+    if len(closes) <= bars or closes[-1 - bars] <= 0:
         return None
     return closes[-1] / closes[-1 - bars] - 1.0
 
@@ -62,7 +62,8 @@ def hourly_vol(closes, bars=12):
     if len(closes) < 4:
         return 0.01
     rets = [math.log(closes[i] / closes[i - 1])
-            for i in range(max(1, len(closes) - bars), len(closes))]
+            for i in range(max(1, len(closes) - bars), len(closes))
+            if closes[i] > 0 and closes[i - 1] > 0]
     if len(rets) < 3:
         return 0.01
     mean = sum(rets) / len(rets)
@@ -86,7 +87,13 @@ class Bot:
         self.probe_names = set()  # symbols bought by the activity floor
         self.last_buy_seq = -99
         self.orders_sent = 0
+        self.order_no = 0  # client_id counter: unique for the whole run
         self.seq = -1
+
+    def next_client_id(self, side):
+        """Fresh protocol client_id (required on every order, never reused)."""
+        self.order_no += 1
+        return "%s%d" % (side[0], self.order_no)
 
     # -- signal helpers ----------------------------------------------------
     def score(self, symbol):
@@ -100,7 +107,10 @@ class Bot:
         fast = ema(c[-10:], 3)
         slow = ema(c[-14:], 8)
         last = c[-1]
-        near_high = last / max(c[-13:])  # 1.0 at the 12-bar high
+        peak = max(c[-13:])
+        if peak <= 0 or last <= 0:
+            return None
+        near_high = last / peak  # 1.0 at the 12-bar high
         if fast is None or slow is None:
             return None
         # Hard quality gates: uptrend, positive momentum, not a falling
@@ -167,7 +177,7 @@ class Bot:
 
         # 1) Exits first: stops and flips on everything held.
         for sym in sorted(held):
-            c = self.closes[sym]
+            c = self.closes.get(sym) or []
             if not c:
                 continue
             last = c[-1]
@@ -185,7 +195,9 @@ class Bot:
                 soft = True  # recycle a probe that is not working
             hard = gain <= HARD_STOP or from_peak <= trail
             if hard or (soft and held_bars >= MIN_HOLD_BARS):
-                orders.append({"side": "sell", "symbol": sym,
+                orders.append({"side": "sell",
+                               "client_id": self.next_client_id("sell"),
+                               "symbol": sym,
                                "qty": str(held[sym]),
                                "max_slippage_bps": SELL_SLIPPAGE_BPS})
                 self.sold_at[sym] = self.seq
@@ -255,7 +267,9 @@ class Bot:
             notional = min(int(equity * weight), room, cash)
             if notional < MIN_NOTIONAL:
                 continue
-            orders.append({"side": "buy", "symbol": sym,
+            orders.append({"side": "buy",
+                           "client_id": self.next_client_id("buy"),
+                           "symbol": sym,
                            "notional_quote_units": str(notional),
                            "max_slippage_bps": BUY_SLIPPAGE_BPS})
             self.pending_buy[sym] = self.seq
@@ -271,6 +285,43 @@ class Bot:
         return orders
 
 
+def wire_orders(orders):
+    """Keep only schema-exact orders; a malformed one must never reach stdout."""
+    clean = []
+    seen = set()
+    for order in orders or []:
+        try:
+            side = order["side"]
+            cid = order["client_id"]
+            symbol = order["symbol"]
+            bps = int(order["max_slippage_bps"])
+            if side not in ("buy", "sell") or cid in seen:
+                continue
+            if not cid or cid.startswith("_") or len(cid) > 64:
+                continue
+            if not symbol or not (0 <= bps <= 10000):
+                continue
+            if side == "buy":
+                amount = int(order["notional_quote_units"])
+                if amount <= 0:
+                    continue
+                clean.append({"side": side, "client_id": cid,
+                              "symbol": symbol,
+                              "notional_quote_units": str(amount),
+                              "max_slippage_bps": bps})
+            else:
+                qty = int(order["qty"])
+                if qty <= 0:
+                    continue
+                clean.append({"side": side, "client_id": cid,
+                              "symbol": symbol, "qty": str(qty),
+                              "max_slippage_bps": bps})
+            seen.add(cid)
+        except Exception:
+            continue
+    return clean[:16]
+
+
 def main():
     bot = None
     out = sys.stdout
@@ -278,17 +329,38 @@ def main():
         line = line.strip()
         if not line:
             continue
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue  # no seq to echo; nothing protocol-shaped to send
+        if not isinstance(msg, dict):
+            continue
         kind = msg.get("type")
         if kind == "hello":
-            bot = Bot(msg)
-        elif kind == "batch" and bot is not None:
-            orders = bot.on_batch(msg)
-            reply = {"type": "reply", "seq": msg["seq"], "orders": orders}
+            try:
+                bot = Bot(msg)
+            except Exception:
+                bot = None
+        elif kind == "batch":
+            # Exactly one reply per batch, echoing seq, even if the
+            # strategy raised: silence or a crash breaks the protocol,
+            # an empty orders list does not.
+            orders = []
+            if bot is not None:
+                try:
+                    orders = wire_orders(bot.on_batch(msg))
+                except Exception:
+                    orders = []
+            try:
+                seq = int(msg["seq"])
+            except Exception:
+                continue
+            reply = {"type": "reply", "seq": seq, "orders": orders}
             out.write(json.dumps(reply, separators=(",", ":")) + "\n")
             out.flush()
         elif kind == "done":
             break
+    # EOF without done: just exit; stdout held only reply lines.
 
 
 if __name__ == "__main__":

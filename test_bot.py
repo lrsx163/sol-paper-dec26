@@ -75,6 +75,16 @@ def run_scenario(drift, bars=72, wiggle=0.002):
         reply_orders = bot.on_batch(batch)
         assert len(reply_orders) <= 16
         for order in reply_orders:
+            # protocol.schema.json: client_id is required on every order,
+            # and no extra keys are allowed (additionalProperties false).
+            assert order["client_id"] and not order["client_id"].startswith("_")
+            if order["side"] == "buy":
+                assert set(order) == {"side", "client_id", "symbol",
+                                      "notional_quote_units",
+                                      "max_slippage_bps"}
+            else:
+                assert set(order) == {"side", "client_id", "symbol", "qty",
+                                      "max_slippage_bps"}
             assert order["symbol"] in SYMBOLS
             assert 0 <= order["max_slippage_bps"] <= 10_000
             if order["side"] == "buy":
